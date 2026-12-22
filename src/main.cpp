@@ -5,6 +5,20 @@ constexpr uint8_t MPU_ADDR = 0x68;
 constexpr int SDA_PIN = 21;
 constexpr int SCL_PIN = 22;
 
+constexpr uint32_t LOOP_US = 2000; // 500 Hz
+constexpr float ACC_LSB = 8192.0f; // +-4 g
+constexpr float GYR_LSB = 65.5f;   // +-500 dps
+constexpr float ALPHA = 0.98f;     // complementary filter: gyro weight
+constexpr int CAL_SAMPLES = 1000;
+
+float gyroBias[3] = {0, 0, 0};
+float roll = 0, pitch = 0;
+
+struct Imu
+{
+  float ax, ay, az, gx, gy, gz;
+};
+
 void writeReg(uint8_t reg, uint8_t val)
 {
   Wire.beginTransmission(MPU_ADDR);
@@ -26,60 +40,109 @@ bool readRegs(uint8_t reg, uint8_t *buf, size_t len)
   return true;
 }
 
-void scanI2C()
+bool readImu(Imu &r)
 {
-  Serial.println("I2C scan:");
-  for (uint8_t addr = 1; addr < 127; addr++)
-  {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0)
-    {
-      Serial.printf("  found 0x%02X\n", addr);
-    }
-  }
+  uint8_t b[14];
+  if (!readRegs(0x3B, b, 14))
+    return false;
+  auto s16 = [&](int i)
+  { return (int16_t)((b[i] << 8) | b[i + 1]); };
+  r.ax = s16(0) / ACC_LSB;
+  r.ay = s16(2) / ACC_LSB;
+  r.az = s16(4) / ACC_LSB;
+  r.gx = s16(8) / GYR_LSB;
+  r.gy = s16(10) / GYR_LSB;
+  r.gz = s16(12) / GYR_LSB;
+  return true;
 }
 
 void setup()
 {
-  Serial.begin(115200);
+  Serial.begin(921600);
   delay(1000);
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(400000);
 
-  scanI2C();
+  writeReg(0x6B, 0x01); // wake up, clock from gyro PLL
+  delay(100);
+  writeReg(0x1A, 0x02); // DLPF ~94 Hz
+  writeReg(0x19, 0x00); // sample rate divider 0
+  writeReg(0x1B, 0x08); // gyro +-500 dps
+  writeReg(0x1C, 0x08); // accel +-4 g
 
-  uint8_t who = 0;
-  if (readRegs(0x75, &who, 1))
+  Serial.println("Calibrating gyro, keep the board still...");
+  float sum[3] = {0, 0, 0};
+  float axs = 0, ays = 0, azs = 0;
+  int n = 0;
+  for (int i = 0; i < CAL_SAMPLES; i++)
   {
-    Serial.printf("WHO_AM_I = 0x%02X (MPU-6050 should be 0x68)\n", who);
+    Imu r;
+    if (readImu(r))
+    {
+      sum[0] += r.gx;
+      sum[1] += r.gy;
+      sum[2] += r.gz;
+      axs += r.ax;
+      ays += r.ay;
+      azs += r.az;
+      n++;
+    }
+    delay(2);
   }
-  else
+  if (n == 0)
   {
-    Serial.println("WHO_AM_I read failed");
+    Serial.println("IMU read failed");
+    while (true)
+      delay(1000);
   }
-
-  writeReg(0x6B, 0x00); // PWR_MGMT_1: wake up (chip starts in sleep)
+  for (int i = 0; i < 3; i++)
+    gyroBias[i] = sum[i] / n;
+  axs /= n;
+  ays /= n;
+  azs /= n;
+  roll = atan2f(ays, azs) * RAD_TO_DEG;
+  pitch = atan2f(-axs, sqrtf(ays * ays + azs * azs)) * RAD_TO_DEG;
+  Serial.printf("Gyro bias: %.2f %.2f %.2f dps\n", gyroBias[0], gyroBias[1], gyroBias[2]);
 }
 
 void loop()
 {
-  uint8_t b[14];
-  if (!readRegs(0x3B, b, 14))
-  {
-    Serial.println("read failed");
-    delay(500);
-    return;
-  }
-  int16_t ax = (b[0] << 8) | b[1];
-  int16_t ay = (b[2] << 8) | b[3];
-  int16_t az = (b[4] << 8) | b[5];
-  int16_t gx = (b[8] << 8) | b[9];
-  int16_t gy = (b[10] << 8) | b[11];
-  int16_t gz = (b[12] << 8) | b[13];
+  static uint32_t nextTick = micros();
+  static uint32_t lastTick = micros();
+  static uint32_t lastPrint = 0;
+  static uint32_t maxGap = 0, lateCount = 0;
 
-  // defaults: accel +-2 g (16384 LSB/g), gyro +-250 dps (131 LSB/dps)
-  Serial.printf("a[g] %6.2f %6.2f %6.2f | g[dps] %7.2f %7.2f %7.2f\n",
-                ax / 16384.0, ay / 16384.0, az / 16384.0,
-                gx / 131.0, gy / 131.0, gz / 131.0);
-  delay(200);
+  while ((int32_t)(micros() - nextTick) < 0)
+  {
+  } // wait for the next tick
+  uint32_t now = micros();
+  uint32_t gap = now - lastTick;
+  lastTick = now;
+  nextTick += LOOP_US;
+  float dt = gap * 1e-6f;
+  if (gap > maxGap)
+    maxGap = gap;
+  if (gap > LOOP_US + 500)
+    lateCount++;
+
+  Imu r;
+  if (!readImu(r))
+    return;
+
+  float gx = r.gx - gyroBias[0];
+  float gy = r.gy - gyroBias[1];
+
+  float accRoll = atan2f(r.ay, r.az) * RAD_TO_DEG;
+  float accPitch = atan2f(-r.ax, sqrtf(r.ay * r.ay + r.az * r.az)) * RAD_TO_DEG;
+
+  roll = ALPHA * (roll + gx * dt) + (1.0f - ALPHA) * accRoll;
+  pitch = ALPHA * (pitch + gy * dt) + (1.0f - ALPHA) * accPitch;
+
+  if (now - lastPrint >= 100000)
+  {
+    lastPrint = now;
+    Serial.printf("roll %6.1f pitch %6.1f | max gap %lu us, late %lu\n",
+                  roll, pitch, (unsigned long)maxGap, (unsigned long)lateCount);
+    maxGap = 0;
+  }
 }
