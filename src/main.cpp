@@ -56,9 +56,51 @@ bool readImu(Imu &r)
   return true;
 }
 
+void flightTask(void *)
+{
+  TickType_t lastWake = xTaskGetTickCount();
+  uint32_t lastTick = micros();
+  uint32_t lastPrint = 0;
+  uint32_t maxGap = 0, lateCount = 0;
+
+  for (;;)
+  {
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(2)); // 500 Hz (tick = 1 ms)
+    uint32_t now = micros();
+    uint32_t gap = now - lastTick;
+    lastTick = now;
+    float dt = gap * 1e-6f;
+    if (gap > maxGap)
+      maxGap = gap;
+    if (gap > LOOP_US + 500)
+      lateCount++;
+
+    Imu r;
+    if (!readImu(r))
+      continue;
+
+    float gx = r.gx - gyroBias[0];
+    float gy = r.gy - gyroBias[1];
+    float accRoll = atan2f(r.ay, r.az) * RAD_TO_DEG;
+    float accPitch = atan2f(-r.ax, sqrtf(r.ay * r.ay + r.az * r.az)) * RAD_TO_DEG;
+
+    roll = ALPHA * (roll + gx * dt) + (1.0f - ALPHA) * accRoll;
+    pitch = ALPHA * (pitch + gy * dt) + (1.0f - ALPHA) * accPitch;
+
+    if (now - lastPrint >= 100000)
+    {
+      lastPrint = now;
+      Serial.printf("roll %6.1f pitch %6.1f | max gap %lu us, late %lu\n",
+                    roll, pitch, (unsigned long)maxGap, (unsigned long)lateCount);
+      maxGap = 0;
+    }
+  }
+}
+
 void setup()
 {
   Serial.begin(921600);
+  Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
   delay(1000);
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(400000);
@@ -103,46 +145,11 @@ void setup()
   roll = atan2f(ays, azs) * RAD_TO_DEG;
   pitch = atan2f(-axs, sqrtf(ays * ays + azs * azs)) * RAD_TO_DEG;
   Serial.printf("Gyro bias: %.2f %.2f %.2f dps\n", gyroBias[0], gyroBias[1], gyroBias[2]);
-}
 
+  xTaskCreatePinnedToCore(flightTask, "flight", 4096, nullptr,
+                          configMAX_PRIORITIES - 2, nullptr, 1);
+}
 void loop()
 {
-  static uint32_t nextTick = micros();
-  static uint32_t lastTick = micros();
-  static uint32_t lastPrint = 0;
-  static uint32_t maxGap = 0, lateCount = 0;
-
-  while ((int32_t)(micros() - nextTick) < 0)
-  {
-  } // wait for the next tick
-  uint32_t now = micros();
-  uint32_t gap = now - lastTick;
-  lastTick = now;
-  nextTick += LOOP_US;
-  float dt = gap * 1e-6f;
-  if (gap > maxGap)
-    maxGap = gap;
-  if (gap > LOOP_US + 500)
-    lateCount++;
-
-  Imu r;
-  if (!readImu(r))
-    return;
-
-  float gx = r.gx - gyroBias[0];
-  float gy = r.gy - gyroBias[1];
-
-  float accRoll = atan2f(r.ay, r.az) * RAD_TO_DEG;
-  float accPitch = atan2f(-r.ax, sqrtf(r.ay * r.ay + r.az * r.az)) * RAD_TO_DEG;
-
-  roll = ALPHA * (roll + gx * dt) + (1.0f - ALPHA) * accRoll;
-  pitch = ALPHA * (pitch + gy * dt) + (1.0f - ALPHA) * accPitch;
-
-  if (now - lastPrint >= 100000)
-  {
-    lastPrint = now;
-    Serial.printf("roll %6.1f pitch %6.1f | max gap %lu us, late %lu\n",
-                  roll, pitch, (unsigned long)maxGap, (unsigned long)lateCount);
-    maxGap = 0;
-  }
+  vTaskDelete(NULL); // nothing to do here, the flight task does the work
 }
