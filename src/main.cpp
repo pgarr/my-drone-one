@@ -12,6 +12,7 @@ constexpr float ACC_LSB = 8192.0f; // +-4 g
 constexpr float GYR_LSB = 65.5f;   // +-500 dps
 constexpr float ALPHA = 0.98f;     // complementary filter: gyro weight
 constexpr int CAL_SAMPLES = 1000;
+constexpr uint32_t FAILSAFE_MS = 300;
 
 float gyroBias[3] = {0, 0, 0};
 float roll = 0, pitch = 0; // owned by the flight task after it starts
@@ -21,6 +22,7 @@ struct FlightState
 {
   float roll, pitch;
   uint32_t maxGap, late, i2cErrors;
+  bool failsafe;
 };
 FlightState shared = {};
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
@@ -99,7 +101,12 @@ void flightTask(void *)
       i2cErrors++;
     }
 
+    ControlState c = commGetControl();
+    // millis() must be read after the snapshot, otherwise the age can underflow
+    bool failsafe = !c.valid || millis() - c.lastRxMs > FAILSAFE_MS;
+
     portENTER_CRITICAL(&stateMux);
+    shared.failsafe = failsafe;
     shared.roll = roll;
     shared.pitch = pitch;
     if (gap > shared.maxGap)
@@ -160,6 +167,7 @@ void setup()
   Serial.printf("Gyro bias: %.2f %.2f %.2f dps\n", gyroBias[0], gyroBias[1], gyroBias[2]);
 
   commBegin();
+
   xTaskCreatePinnedToCore(flightTask, "flight", 8192, nullptr,
                           configMAX_PRIORITIES - 2, nullptr, 1);
 }
@@ -171,9 +179,13 @@ void loop()
   shared.maxGap = 0;
   portEXIT_CRITICAL(&stateMux);
 
-  Serial.printf("roll %6.1f pitch %6.1f | max gap %lu us, late %lu, i2c err %lu\n",
+  ControlState c = commGetControl();
+  Serial.printf("roll %6.1f pitch %6.1f | gap %lu late %lu i2c %lu | "
+                "FS %d seq %lu thr %d rpy %d %d %d arm %d ok %lu bad %lu\n",
                 s.roll, s.pitch, (unsigned long)s.maxGap, (unsigned long)s.late,
-                (unsigned long)s.i2cErrors);
+                (unsigned long)s.i2cErrors, s.failsafe, (unsigned long)c.seq,
+                c.throttle, c.roll, c.pitch, c.yaw, c.arm,
+                (unsigned long)c.rxOk, (unsigned long)c.rxBad);
   commUpdate();
   delay(100);
 }

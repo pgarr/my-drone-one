@@ -12,13 +12,85 @@ namespace
     AsyncWebServer server(80);
     AsyncWebSocket ws("/ws");
 
+    ControlState control = {};
+    uint32_t activeClient = 0; // only the newest connection may control
+    portMUX_TYPE controlMux = portMUX_INITIALIZER_UNLOCKED;
+
+    void countBad()
+    {
+        portENTER_CRITICAL(&controlMux);
+        control.rxBad++;
+        portEXIT_CRITICAL(&controlMux);
+    }
+
+    // frame: "seq,throttle,roll,pitch,yaw,arm"
+    void handleFrame(uint32_t clientId, const uint8_t *data, size_t len)
+    {
+        char buf[64];
+        if (clientId != activeClient || len >= sizeof(buf))
+            return countBad();
+        memcpy(buf, data, len);
+        buf[len] = '\0';
+
+        unsigned long seq;
+        int thr, roll, pitch, yaw, arm;
+        if (sscanf(buf, "%lu,%d,%d,%d,%d,%d", &seq, &thr, &roll, &pitch, &yaw, &arm) != 6 ||
+            thr < 0 || thr > 1000 || abs(roll) > 500 || abs(pitch) > 500 || abs(yaw) > 500 ||
+            (arm != 0 && arm != 1))
+            return countBad();
+
+        portENTER_CRITICAL(&controlMux);
+        if (control.valid && seq <= control.seq)
+        {
+            control.rxBad++;
+        }
+        else
+        {
+            control.seq = seq;
+            control.throttle = thr;
+            control.roll = roll;
+            control.pitch = pitch;
+            control.yaw = yaw;
+            control.arm = arm;
+            control.valid = true;
+            control.lastRxMs = millis();
+            control.rxOk++;
+        }
+        portEXIT_CRITICAL(&controlMux);
+    }
+
+    void invalidate()
+    {
+        portENTER_CRITICAL(&controlMux);
+        control.valid = false;
+        control.arm = false;
+        control.throttle = 0;
+        portEXIT_CRITICAL(&controlMux);
+    }
+
     void onWsEvent(AsyncWebSocket *, AsyncWebSocketClient *client, AwsEventType type,
-                   void *, uint8_t *, size_t)
+                   void *arg, uint8_t *data, size_t len)
     {
         if (type == WS_EVT_CONNECT)
+        {
+            activeClient = client->id();
+            invalidate(); // new client starts its own sequence
             Serial.printf("WS client %u connected\n", (unsigned)client->id());
+        }
         else if (type == WS_EVT_DISCONNECT)
+        {
+            if (client->id() == activeClient)
+                invalidate(); // immediate failsafe
             Serial.printf("WS client %u disconnected\n", (unsigned)client->id());
+        }
+        else if (type == WS_EVT_DATA)
+        {
+            AwsFrameInfo *info = static_cast<AwsFrameInfo *>(arg);
+            if (info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT)
+                handleFrame(client->id(), data, len);
+            else
+                countBad();
+        }
     }
 }
 
@@ -47,4 +119,12 @@ void commBegin()
 void commUpdate()
 {
     ws.cleanupClients();
+}
+
+ControlState commGetControl()
+{
+    portENTER_CRITICAL(&controlMux);
+    ControlState c = control;
+    portEXIT_CRITICAL(&controlMux);
+    return c;
 }

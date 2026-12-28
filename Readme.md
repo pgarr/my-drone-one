@@ -81,3 +81,11 @@ start with Web App served from ESP (joysticks), full control state + sequence nu
 - Flight task: 8 kB stack, state shared via spinlock, logging in loop()
 - AP: my-drone-one, 192.168.4.1, 1 client; credentials in include/secrets.h (gitignored)
 - Test: AP + phone connected, flight loop late 0, i2c err 0, max gap ~2010 us
+
+## Control protocol (WebSocket /ws)
+
+- Text frame: `seq,throttle(0..1000),roll,pitch,yaw(-500..500),arm(0|1)`
+- Stale/malformed frames rejected; newest client takes control
+- Failsafe: no valid frame for 300 ms or disconnect
+- Test: tools/ws_test.py passed (1650 ok, 100 stale rejected, failsafe on silence and disconnect, flight loop late 0)
+- Observed: occasional bursty delivery, gap est. 100-200 ms
