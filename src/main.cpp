@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <Wire.h>
 
+#include "comm.h"
+
 constexpr uint8_t MPU_ADDR = 0x68;
 constexpr int SDA_PIN = 21;
 constexpr int SCL_PIN = 22;
@@ -12,7 +14,16 @@ constexpr float ALPHA = 0.98f;     // complementary filter: gyro weight
 constexpr int CAL_SAMPLES = 1000;
 
 float gyroBias[3] = {0, 0, 0};
-float roll = 0, pitch = 0;
+float roll = 0, pitch = 0; // owned by the flight task after it starts
+
+// snapshot shared with other tasks, guarded by stateMux
+struct FlightState
+{
+  float roll, pitch;
+  uint32_t maxGap, late, i2cErrors;
+};
+FlightState shared = {};
+portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 
 struct Imu
 {
@@ -60,8 +71,7 @@ void flightTask(void *)
 {
   TickType_t lastWake = xTaskGetTickCount();
   uint32_t lastTick = micros();
-  uint32_t lastPrint = 0;
-  uint32_t maxGap = 0, lateCount = 0;
+  uint32_t lateCount = 0, i2cErrors = 0;
 
   for (;;)
   {
@@ -70,30 +80,33 @@ void flightTask(void *)
     uint32_t gap = now - lastTick;
     lastTick = now;
     float dt = gap * 1e-6f;
-    if (gap > maxGap)
-      maxGap = gap;
     if (gap > LOOP_US + 500)
       lateCount++;
 
     Imu r;
-    if (!readImu(r))
-      continue;
-
-    float gx = r.gx - gyroBias[0];
-    float gy = r.gy - gyroBias[1];
-    float accRoll = atan2f(r.ay, r.az) * RAD_TO_DEG;
-    float accPitch = atan2f(-r.ax, sqrtf(r.ay * r.ay + r.az * r.az)) * RAD_TO_DEG;
-
-    roll = ALPHA * (roll + gx * dt) + (1.0f - ALPHA) * accRoll;
-    pitch = ALPHA * (pitch + gy * dt) + (1.0f - ALPHA) * accPitch;
-
-    if (now - lastPrint >= 100000)
+    if (readImu(r))
     {
-      lastPrint = now;
-      Serial.printf("roll %6.1f pitch %6.1f | max gap %lu us, late %lu\n",
-                    roll, pitch, (unsigned long)maxGap, (unsigned long)lateCount);
-      maxGap = 0;
+      float gx = r.gx - gyroBias[0];
+      float gy = r.gy - gyroBias[1];
+      float accRoll = atan2f(r.ay, r.az) * RAD_TO_DEG;
+      float accPitch = atan2f(-r.ax, sqrtf(r.ay * r.ay + r.az * r.az)) * RAD_TO_DEG;
+
+      roll = ALPHA * (roll + gx * dt) + (1.0f - ALPHA) * accRoll;
+      pitch = ALPHA * (pitch + gy * dt) + (1.0f - ALPHA) * accPitch;
     }
+    else
+    {
+      i2cErrors++;
+    }
+
+    portENTER_CRITICAL(&stateMux);
+    shared.roll = roll;
+    shared.pitch = pitch;
+    if (gap > shared.maxGap)
+      shared.maxGap = gap;
+    shared.late = lateCount;
+    shared.i2cErrors = i2cErrors;
+    portEXIT_CRITICAL(&stateMux);
   }
 }
 
@@ -146,10 +159,21 @@ void setup()
   pitch = atan2f(-axs, sqrtf(ays * ays + azs * azs)) * RAD_TO_DEG;
   Serial.printf("Gyro bias: %.2f %.2f %.2f dps\n", gyroBias[0], gyroBias[1], gyroBias[2]);
 
-  xTaskCreatePinnedToCore(flightTask, "flight", 4096, nullptr,
+  commBegin();
+  xTaskCreatePinnedToCore(flightTask, "flight", 8192, nullptr,
                           configMAX_PRIORITIES - 2, nullptr, 1);
 }
+// logging and housekeeping, low priority (outside the flight loop)
 void loop()
 {
-  vTaskDelete(NULL); // nothing to do here, the flight task does the work
+  portENTER_CRITICAL(&stateMux);
+  FlightState s = shared;
+  shared.maxGap = 0;
+  portEXIT_CRITICAL(&stateMux);
+
+  Serial.printf("roll %6.1f pitch %6.1f | max gap %lu us, late %lu, i2c err %lu\n",
+                s.roll, s.pitch, (unsigned long)s.maxGap, (unsigned long)s.late,
+                (unsigned long)s.i2cErrors);
+  commUpdate();
+  delay(100);
 }

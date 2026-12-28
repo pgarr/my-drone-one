@@ -73,3 +73,11 @@ start with Web App served from ESP (joysticks), full control state + sequence nu
 | BT2.0 charge lead         | BT2.0 connector on a short lead to the charger                                                              |
 | LiPo safety bag           | Charging and storage                                                                                        |
 | USB cable                 | Programming the board                                                                                       |
+
+## Firmware
+
+- platform: espressif32@6.12.0 (Arduino core 2.0.17)
+- libs: AsyncTCP 3.6.1, ESPAsyncWebServer 3.12.1; AsyncTCP pinned to core 0
+- Flight task: 8 kB stack, state shared via spinlock, logging in loop()
+- AP: my-drone-one, 192.168.4.1, 1 client; credentials in include/secrets.h (gitignored)
+- Test: AP + phone connected, flight loop late 0, i2c err 0, max gap ~2010 us
