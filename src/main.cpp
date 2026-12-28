@@ -181,11 +181,12 @@ void loop()
 
   ControlState c = commGetControl();
   Serial.printf("roll %6.1f pitch %6.1f | gap %lu late %lu i2c %lu | "
-                "FS %d seq %lu thr %d rpy %d %d %d arm %d ok %lu bad %lu\n",
+                "FS %d seq %lu thr %d rpy %d %d %d arm %d ok %lu bad %lu rxgap %lu\n",
                 s.roll, s.pitch, (unsigned long)s.maxGap, (unsigned long)s.late,
                 (unsigned long)s.i2cErrors, s.failsafe, (unsigned long)c.seq,
                 c.throttle, c.roll, c.pitch, c.yaw, c.arm,
-                (unsigned long)c.rxOk, (unsigned long)c.rxBad);
+                (unsigned long)c.rxOk, (unsigned long)c.rxBad,
+                (unsigned long)commTakeMaxRxGap());
   commUpdate();
   delay(100);
 }

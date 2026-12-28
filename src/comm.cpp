@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <LittleFS.h>
 #include <ESPAsyncWebServer.h>
 
 namespace
@@ -14,6 +15,7 @@ namespace
 
     ControlState control = {};
     uint32_t activeClient = 0; // only the newest connection may control
+    uint32_t maxRxGap = 0;
     portMUX_TYPE controlMux = portMUX_INITIALIZER_UNLOCKED;
 
     void countBad()
@@ -46,6 +48,9 @@ namespace
         }
         else
         {
+            uint32_t now = millis();
+            if (control.valid && now - control.lastRxMs > maxRxGap)
+                maxRxGap = now - control.lastRxMs;
             control.seq = seq;
             control.throttle = thr;
             control.roll = roll;
@@ -53,7 +58,7 @@ namespace
             control.yaw = yaw;
             control.arm = arm;
             control.valid = true;
-            control.lastRxMs = millis();
+            control.lastRxMs = now;
             control.rxOk++;
         }
         portEXIT_CRITICAL(&controlMux);
@@ -108,12 +113,23 @@ void commBegin()
 
     ws.onEvent(onWsEvent);
     server.addHandler(&ws);
-    server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
-              { request->send(200, "text/plain", "my-drone-one OK"); });
+    if (LittleFS.begin())
+        server.serveStatic("/", LittleFS, "/").setDefaultFile("index.html").setCacheControl("no-cache");
+    else
+        Serial.println("LittleFS mount failed (run: pio run -t uploadfs)");
     server.begin();
 
     Serial.print("AP ready, IP: ");
     Serial.println(WiFi.softAPIP());
+}
+
+uint32_t commTakeMaxRxGap()
+{
+    portENTER_CRITICAL(&controlMux);
+    uint32_t gap = maxRxGap;
+    maxRxGap = 0;
+    portEXIT_CRITICAL(&controlMux);
+    return gap;
 }
 
 void commUpdate()

@@ -15,3 +15,4 @@ struct ControlState
 void commBegin();              // start access point + HTTP/WebSocket server
 void commUpdate();             // call periodically from loop()
 ControlState commGetControl(); // thread-safe snapshot
+uint32_t commTakeMaxRxGap();   // longest gap between accepted frames [ms], then reset

@@ -89,3 +89,11 @@ start with Web App served from ESP (joysticks), full control state + sequence nu
 - Failsafe: no valid frame for 300 ms or disconnect
 - Test: tools/ws_test.py passed (1650 ok, 100 stale rejected, failsafe on silence and disconnect, flight loop late 0)
 - Observed: occasional bursty delivery, gap est. 100-200 ms
+
+## Web UI
+
+- data/index.html on LittleFS, upload with `pio run -t uploadfs`
+- Frames at 50 Hz; throttle holds, arm only at zero throttle
+- Phone test passed, max rxgap 40 ms
+- Page load delays flight loop to ~2.5 ms (likely flash read); harmless while disarmed
+- The `index.html.gz does not exist` log error is expected

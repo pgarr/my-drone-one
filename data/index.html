@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,user-scalable=no"
+    />
+    <title>my-drone-one</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #111;
+        color: #eee;
+        font:
+          16px system-ui,
+          sans-serif;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+      }
+      header {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 16px;
+      }
+      button {
+        font: inherit;
+        font-weight: 700;
+        padding: 12px 24px;
+        border: 0;
+        border-radius: 8px;
+        background: #444;
+        color: #fff;
+      }
+      #arm.on {
+        background: #e67e00;
+      }
+      #stop {
+        background: #c62828;
+      }
+      main {
+        flex: 1;
+        display: flex;
+        justify-content: space-around;
+        align-items: center;
+      }
+      .pad {
+        position: relative;
+        width: min(42vw, 65vh);
+        aspect-ratio: 1;
+        border: 2px solid #555;
+        border-radius: 50%;
+        touch-action: none;
+      }
+      .knob {
+        position: absolute;
+        width: 22%;
+        height: 22%;
+        border-radius: 50%;
+        background: #2e8bff;
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <button id="arm">ARM</button>
+      <div id="info">connecting…</div>
+      <button id="stop">STOP</button>
+    </header>
+    <main>
+      <div class="pad" id="left"><div class="knob"></div></div>
+      <div class="pad" id="right"><div class="knob"></div></div>
+    </main>
+    <script>
+      const state = { thr: 0, roll: 0, pitch: 0, yaw: 0, arm: 0 };
+      const armBtn = document.getElementById("arm");
+      const info = document.getElementById("info");
+      const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+      let ws,
+        seq = 0;
+
+      function pad(id, onStart, onMove, onEnd, position) {
+        const el = document.getElementById(id);
+        const knob = el.firstElementChild;
+        let pointer = null,
+          start;
+        const draw = () => {
+          const [x, y] = position(); // -1..1
+          knob.style.left = 50 + x * 39 + "%";
+          knob.style.top = 50 - y * 39 + "%";
+        };
+        const move = (e) => {
+          if (e.pointerId !== pointer) return;
+          const r = el.getBoundingClientRect(),
+            half = r.width / 2;
+          onMove(
+            clamp((e.clientX - r.left - half) / half, -1, 1),
+            clamp((r.top + half - e.clientY) / half, -1, 1),
+            (start - e.clientY) / r.height,
+          );
+          draw();
+        };
+        el.addEventListener("pointerdown", (e) => {
+          if (pointer !== null) return;
+          pointer = e.pointerId;
+          start = e.clientY;
+          el.setPointerCapture(pointer);
+          onStart();
+          move(e);
+        });
+        el.addEventListener("pointermove", move);
+        const end = (e) => {
+          if (e.pointerId !== pointer) return;
+          pointer = null;
+          onEnd();
+          draw();
+        };
+        el.addEventListener("pointerup", end);
+        el.addEventListener("pointercancel", end);
+        draw();
+        return {
+          draw,
+          rebase: () => {
+            pointer = null;
+          },
+        };
+      }
+
+      // left: throttle is relative (no jump on touch) and holds; yaw springs back
+      let baseThr = 0;
+      const left = pad(
+        "left",
+        () => {
+          baseThr = state.thr;
+        },
+        (x, _y, dragUp) => {
+          state.yaw = Math.round(x * 500);
+          state.thr = Math.round(clamp(baseThr + dragUp * 1000, 0, 1000));
+        },
+        () => {
+          state.yaw = 0;
+        },
+        () => [state.yaw / 500, state.thr / 500 - 1],
+      );
+
+      // right: roll and pitch, both spring back
+      const right = pad(
+        "right",
+        () => {},
+        (x, y) => {
+          state.roll = Math.round(x * 500);
+          state.pitch = Math.round(y * 500);
+        },
+        () => {
+          state.roll = 0;
+          state.pitch = 0;
+        },
+        () => [state.roll / 500, state.pitch / 500],
+      );
+
+      function send() {
+        // skip when data is still queued, so a stall does not build a backlog
+        if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 0) return;
+        ws.send(
+          [
+            ++seq,
+            state.thr,
+            state.roll,
+            state.pitch,
+            state.yaw,
+            state.arm,
+          ].join(","),
+        );
+      }
+
+      function refresh() {
+        armBtn.classList.toggle("on", !!state.arm);
+        armBtn.textContent = state.arm ? "ARMED" : "ARM";
+      }
+
+      function disarm() {
+        Object.assign(state, { thr: 0, roll: 0, pitch: 0, yaw: 0, arm: 0 });
+        left.rebase();
+        right.rebase();
+        left.draw();
+        right.draw();
+        refresh();
+      }
+
+      armBtn.addEventListener("click", () => {
+        if (ws.readyState === WebSocket.OPEN && state.thr === 0) state.arm = 1;
+        refresh();
+      });
+      document.getElementById("stop").addEventListener("pointerdown", () => {
+        disarm();
+        send();
+      });
+
+      function connect() {
+        ws = new WebSocket(`ws://${location.host}/ws`);
+        ws.onopen = () => {
+          seq = 0;
+          disarm();
+        };
+        ws.onclose = () => {
+          disarm();
+          setTimeout(connect, 1000);
+        };
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          disarm();
+          send();
+          ws.close();
+        }
+      });
+
+      connect();
+      setInterval(send, 20);
+      setInterval(() => {
+        info.textContent =
+          ws.readyState === WebSocket.OPEN
+            ? `T ${state.thr}  Y ${state.yaw}  R ${state.roll}  P ${state.pitch}`
+            : "disconnected";
+      }, 100);
+    </script>
+  </body>
+</html>
